@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Guitar Tab Listener</title>
+<meta name="claude:search" content="A web tool that listens to a classical guitar through the microphone and writes the played notes as a six line tablature. It shows the current note, string, fret and frequency, with Start, Undo, Clear and Copy buttons. Similar to a guitar tuner or a melody to tab transcriber. Single notes only.">
+<style>
+:root{--bg:#fafaf8;--fg:#1d1d1b;--mut:#6b6b66;--card:#fff;--line:#d9d9d3;--go:#2e8b57;--stop:#c0392b;--acc:#3d6fd9;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#161615;--fg:#ececea;--mut:#9a9a94;--card:#1f1f1d;--line:#3a3a36;--go:#3aa56a;--stop:#d9503f;--acc:#6f95ee;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#161615;--fg:#ececea;--mut:#9a9a94;--card:#1f1f1d;--line:#3a3a36;--go:#3aa56a;--stop:#d9503f;--acc:#6f95ee;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;padding:env(safe-area-inset-top,0px) 10px env(safe-area-inset-bottom,0px);gap:8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 12px;text-align:center}
+#note{font-size:56px;font-weight:700;line-height:1.05}
+#sol{font-size:20px;color:var(--mut);min-height:26px}
+#info{font-size:14px;color:var(--mut);min-height:20px}
+#status{font-size:13px;color:var(--mut);text-align:center;min-height:18px}
+.row{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--mut)}
+.row span{width:78px}
+.meter{flex:1;height:10px;background:var(--line);border-radius:6px;overflow:hidden}
+#lvl{height:100%;width:0;background:var(--acc)}
+input[type=range]{flex:1}
+#tabbox{flex:1;min-height:120px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px}
+pre{margin:0;font:13px/1.35 ui-monospace,Menlo,Consolas,"Courier New",monospace}
+.btns{display:flex;gap:8px;padding-bottom:8px}
+button{flex:1;padding:14px 4px;font-size:16px;border:0;border-radius:12px;background:var(--line);color:var(--fg)}
+#go{background:var(--go);color:#fff;font-weight:600}
+#go.on{background:var(--stop)}
+</style>
+</head>
+<body>
+<div class="card"><div id="note">--</div><div id="sol"></div><div id="info">String - | Fret - | - Hz</div></div>
+<div id="status">Press Start and allow the microphone</div>
+<div class="row"><span>Level</span><div class="meter"><div id="lvl"></div></div></div>
+<div class="row"><span>Sensitivity</span><input id="sens" type="range" min="0" max="100" value="60"></div>
+<div id="tabbox"><pre id="tab"></pre></div>
+<div class="btns"><button id="go">Start</button><button id="undo">Undo</button><button id="clear">Clear</button><button id="copy">Copy</button></div>
+<script>
+const HOP=1024,WIN=4096,NF=8192,FMIN=75,FMAX=1100,MMIN=40,MMAX=83;
+const CLARITY=0.55,PEAK=0.85,STABLE=4,SIL=3,ONSET=1.8,GAP=5,LEG=2,HJ=[12,19,24];
+const EN=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const SOL=['Do','Do#','Re','Re#','Mi','Fa','Fa#','Sol','Sol#','La','La#','Si'];
+const LAB=['e','B','G','D','A','E'],OPEN=[64,59,55,50,45,40],MAXF=19,PER=8;
+const nn=m=>EN[m%12]+(Math.floor(m/12)-1), sn=m=>SOL[m%12]+' '+(Math.floor(m/12)-1);
+
+function fft(re,im,inv){
+  const n=re.length;
+  for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;if(i<j){let t=re[i];re[i]=re[j];re[j]=t;t=im[i];im[i]=im[j];im[j]=t;}}
+  for(let len=2;len<=n;len<<=1){
+    const ang=2*Math.PI/len*(inv?1:-1),wr=Math.cos(ang),wi=Math.sin(ang),h=len>>1;
+    for(let i=0;i<n;i+=len){
+      let cr=1,ci=0;
+      for(let k=0;k<h;k++){
+        const a=i+k,b=a+h,xr=re[b]*cr-im[b]*ci,xi=re[b]*ci+im[b]*cr;
+        re[b]=re[a]-xr;im[b]=im[a]-xi;re[a]+=xr;im[a]+=xi;
+        const t=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=t;
+      }
+    }
+  }
+  if(inv)for(let i=0;i<n;i++){re[i]/=n;im[i]/=n;}
+}
+
+class Detector{
+  constructor(sr){
+    this.sr=sr;this.win=new Float64Array(WIN);
+    for(let i=0;i<WIN;i++)this.win[i]=0.5-0.5*Math.cos(2*Math.PI*i/(WIN-1));
+    const re=new Float64Array(NF),im=new Float64Array(NF);
+    re.set(this.win);fft(re,im,false);
+    for(let i=0;i<NF;i++){re[i]=re[i]*re[i]+im[i]*im[i];im[i]=0;}
+    fft(re,im,true);
+    this.wac=new Float64Array(WIN);
+    for(let i=0;i<WIN;i++)this.wac[i]=re[i]/re[0];
+    this.minLag=Math.max(2,Math.floor(sr/FMAX));
+    this.maxLag=Math.min(WIN>>1,Math.ceil(sr/FMIN));
+    this.re=new Float64Array(NF);this.im=new Float64Array(NF);this.a=new Float64Array(this.maxLag+2);
+  }
+  detect(x){
+    const re=this.re,im=this.im;let mean=0;
+    for(let i=0;i<WIN;i++)mean+=x[i];mean/=WIN;
+    re.fill(0);im.fill(0);
+    for(let i=0;i<WIN;i++)re[i]=(x[i]-mean)*this.win[i];
+    fft(re,im,false);
+    for(let i=0;i<NF;i++){re[i]=re[i]*re[i]+im[i]*im[i];im[i]=0;}
+    fft(re,im,true);
+    if(re[0]<=1e-9)return null;
+    const a=this.a,r0=re[0];
+    for(let l=0;l<=this.maxLag+1;l++)a[l]=re[l]/this.wac[l]/r0;
+    const pk=[];let vmax=0;
+    for(let l=this.minLag;l<=this.maxLag;l++){
+      if(a[l]>a[l-1]&&a[l]>=a[l+1]){pk.push(l);if(a[l]>vmax)vmax=a[l];}
+    }
+    if(!pk.length||vmax<CLARITY)return null;
+    let lag=pk[0];
+    for(const l of pk){if(a[l]>=PEAK*vmax){lag=l;break;}}
+    const y0=a[lag-1],y1=a[lag],y2=a[lag+1],den=y0-2*y1+y2;
+    let d=den<-1e-12?0.5*(y0-y2)/den:0;d=Math.max(-1,Math.min(1,d));
+    return {freq:this.sr/(lag+d),clarity:y1};
+  }
+}
+
+function analyze(det,buf){
+  let m=0;for(let i=WIN-HOP;i<WIN;i++)m+=buf[i];m/=HOP;
+  let s=0;for(let i=WIN-HOP;i<WIN;i++){const v=buf[i]-m;s+=v*v;}
+  const out={rms:Math.sqrt(s/HOP),freq:null,midi:null,cents:0};
+  const r=det.detect(buf);
+  if(r){
+    const mf=69+12*Math.log2(r.freq/440),mi=Math.round(mf);
+    if(mi>=MMIN&&mi<=MMAX){out.freq=r.freq;out.midi=mi;out.cents=(mf-mi)*100;}
+  }
+  return out;
+}
+
+class Tracker{
+  constructor(){this.reset();}
+  reset(){this.hist=[];this.cand=null;this.count=0;this.glitch=0;this.committed=false;this.cm=null;this.armed=false;this.silent=0;this.since=999;}
+  commit(m){this.committed=true;this.cm=m;this.armed=false;return m;}
+  update(midi,rms,thr){
+    this.since++;
+    const mean=this.hist.length?this.hist.reduce((p,q)=>p+q,0)/this.hist.length:0;
+    const ref=Math.max(mean,thr*0.5);
+    this.hist.push(rms);if(this.hist.length>4)this.hist.shift();
+    const loud=rms>=thr;
+    if(loud&&rms>ONSET*ref&&this.since>=GAP){
+      this.since=0;this.armed=true;this.committed=false;this.cm=null;
+      this.cand=null;this.count=0;this.glitch=0;this.silent=0;return null;
+    }
+    if(!loud){
+      this.silent++;this.cand=null;this.count=0;
+      if(this.silent>=SIL){this.committed=false;this.cm=null;this.armed=false;}
+      return null;
+    }
+    this.silent=0;
+    if(midi==null){this.cand=null;this.count=0;return null;}
+    if(midi===this.cand){this.count++;this.glitch=0;}
+    else if(this.cand!==null&&this.count>=2&&this.glitch<1){this.glitch++;return null;}
+    else{this.cand=midi;this.count=1;this.glitch=0;}
+    if(!this.committed){
+      if(this.armed&&this.count>=STABLE)return this.commit(midi);
+    }else if(midi!==this.cm&&this.count>=STABLE+LEG&&rms>=2*thr&&!HJ.includes(Math.abs(midi-this.cm))){
+      return this.commit(midi);
+    }
+    return null;
+  }
+}
+
+function cost(s,f,ps,hand){
+  const ds=ps===null?0:Math.abs(s-ps);
+  const df=f===0?Math.min(hand,3)*0.5:Math.abs(f-hand);
+  return df+0.6*ds+0.02*f-(f===0?0.5:0);
+}
+function choose(midi,prev){
+  const ps=prev?prev.string:null,hand=prev?prev.hand:0;let best=null;
+  for(let s=0;s<6;s++){
+    const f=midi-OPEN[s];
+    if(f>=0&&f<=MAXF){const c=cost(s,f,ps,hand);if(!best||c<best.c)best={c,s,f};}
+  }
+  return best;
+}
+function makeNote(midi,prev){
+  const b=choose(midi,prev);if(!b)return null;
+  return {midi,string:b.s,fret:b.f,hand:b.f>0?b.f:(prev?prev.hand:0)};
+}
+function renderTab(notes){
+  const blocks=[];
+  for(let i=0;i<notes.length;i+=PER)blocks.push(notes.slice(i,i+PER));
+  if(!blocks.length)blocks.push([]);
+  return blocks.map(blk=>{
+    const lines=['  '+blk.map(n=>(' '+nn(n.midi)).padEnd(4)).join('')];
+    lines[0]=lines[0].trimEnd();
+    for(let s=0;s<6;s++){
+      let cells=blk.map(n=>n.string===s?('-'+n.fret).padEnd(4,'-'):'----').join('');
+      cells+='----'.repeat(PER-blk.length);
+      lines.push(LAB[s]+'|'+cells+'|');
+    }
+    return lines.join('\n');
+  }).join('\n\n');
+}
+
+if(typeof document!=='undefined'){
+  const $=id=>document.getElementById(id);
+  let notes=[],tracker=new Tracker(),det=null,ctx=null,stream=null,analyser=null,timer=null,hold=0;
+  const buf=new Float32Array(WIN);
+  const thrOf=v=>0.1*Math.pow(0.02,v/100);
+  let thr=thrOf(60);
+
+  function refresh(scroll){
+    $('tab').textContent=renderTab(notes);
+    if(scroll){const b=$('tabbox');b.scrollTop=b.scrollHeight;}
+  }
+  function clearLive(){$('note').textContent='--';$('sol').textContent='';$('info').textContent='String - | Fret - | - Hz';}
+  function showLive(f){
+    const p=choose(f.midi,notes[notes.length-1]);
+    $('note').textContent=nn(f.midi);$('sol').textContent=sn(f.midi);
+    if(p)$('info').textContent='String '+(p.s+1)+' ('+LAB[p.s]+') | Fret '+p.f+' | '+f.freq.toFixed(1)+' Hz ('+(f.cents>=0?'+':'')+f.cents.toFixed(0)+' cents)';
+  }
+  function tick(){
+    analyser.getFloatTimeDomainData(buf);
+    const f=analyze(det,buf);
+    $('lvl').style.width=(Math.min(1,Math.sqrt(f.rms/0.2))*100)+'%';
+    if(f.midi!==null&&f.rms>=thr){hold=8;showLive(f);}
+    else if(hold>0)hold--;
+    else clearLive();
+    const m=tracker.update(f.midi,f.rms,thr);
+    if(m!==null){const n=makeNote(m,notes[notes.length-1]);if(n){notes.push(n);refresh(true);}}
+  }
+  async function start(){
+    try{
+      stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}});
+      ctx=new (window.AudioContext||window.webkitAudioContext)();
+      await ctx.resume();
+      const src=ctx.createMediaStreamSource(stream);
+      analyser=ctx.createAnalyser();analyser.fftSize=WIN;analyser.smoothingTimeConstant=0;
+      src.connect(analyser);
+      det=new Detector(ctx.sampleRate);tracker.reset();hold=0;
+      timer=setInterval(tick,Math.round(HOP/ctx.sampleRate*1000));
+      $('go').textContent='Stop';$('go').classList.add('on');$('status').textContent='Listening...';
+    }catch(e){
+      $('status').textContent='Microphone error: '+(e&&e.message?e.message:e)+'. Open this page directly in Chrome or Safari over https and allow the microphone.';
+      stop(true);
+    }
+  }
+  function stop(keepMsg){
+    if(timer){clearInterval(timer);timer=null;}
+    if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}
+    if(ctx){ctx.close();ctx=null;}
+    $('go').textContent='Start';$('go').classList.remove('on');$('lvl').style.width='0';clearLive();
+    if(!keepMsg)$('status').textContent='Stopped';
+  }
+  function copyText(t){
+    const done=()=>{$('status').textContent='Tab copied to clipboard';};
+    const fallback=()=>{
+      const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+      document.body.appendChild(ta);ta.select();
+      try{document.execCommand('copy');done();}catch(e){$('status').textContent='Copy failed';}
+      document.body.removeChild(ta);
+    };
+    if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(t).then(done,fallback);else fallback();
+  }
+  $('go').onclick=()=>{timer?stop():start();};
+  $('undo').onclick=()=>{if(notes.length){notes.pop();refresh(true);}};
+  $('clear').onclick=()=>{notes=[];refresh(false);};
+  $('copy').onclick=()=>copyText(renderTab(notes));
+  $('sens').oninput=e=>{thr=thrOf(+e.target.value);};
+  refresh(false);
+}
+</script>
+</body>
+</html>
